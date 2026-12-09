@@ -12,7 +12,7 @@ import streamlit as st
 st.set_page_config(
     page_title="Chain Cooperation | Agricultural Intelligence",
     page_icon="🌱",
-    layout="wide"
+    layout="wide",
 )
 
 DB_PATH = os.getenv("DB_PATH", "chain_ai.db")
@@ -60,6 +60,100 @@ VALID_SOURCES = {
 }
 
 VALID_STATUSES = {"pending", "verified", "rejected"}
+
+# Baseline nutritional values per 100g of edible produce
+NUTRITION_PER_100G = {
+    "Tomato": {
+        "Calories (kcal)": 18.0,
+        "Protein (g)": 0.9,
+        "Carbohydrates (g)": 3.9,
+        "Fiber (g)": 1.2,
+        "Vitamin C (mg)": 13.7,
+        "Potassium (mg)": 237.0,
+        "Vitamin A (mcg)": 42.0,
+    },
+    "Cucumber": {
+        "Calories (kcal)": 15.0,
+        "Protein (g)": 0.7,
+        "Carbohydrates (g)": 3.6,
+        "Fiber (g)": 0.5,
+        "Vitamin C (mg)": 2.8,
+        "Potassium (mg)": 147.0,
+        "Vitamin A (mcg)": 5.0,
+    },
+    "Lettuce": {
+        "Calories (kcal)": 15.0,
+        "Protein (g)": 1.4,
+        "Carbohydrates (g)": 2.9,
+        "Fiber (g)": 1.3,
+        "Vitamin C (mg)": 9.2,
+        "Potassium (mg)": 194.0,
+        "Vitamin A (mcg)": 370.0,
+    },
+    "Strawberry": {
+        "Calories (kcal)": 32.0,
+        "Protein (g)": 0.7,
+        "Carbohydrates (g)": 7.7,
+        "Fiber (g)": 2.0,
+        "Vitamin C (mg)": 58.8,
+        "Potassium (mg)": 153.0,
+        "Vitamin A (mcg)": 1.0,
+    },
+    "Pepper": {
+        "Calories (kcal)": 26.0,
+        "Protein (g)": 1.0,
+        "Carbohydrates (g)": 6.0,
+        "Fiber (g)": 1.7,
+        "Vitamin C (mg)": 127.7,
+        "Potassium (mg)": 211.0,
+        "Vitamin A (mcg)": 157.0,
+    },
+    "Other": {
+        "Calories (kcal)": 25.0,
+        "Protein (g)": 1.0,
+        "Carbohydrates (g)": 5.0,
+        "Fiber (g)": 1.5,
+        "Vitamin C (mg)": 15.0,
+        "Potassium (mg)": 180.0,
+        "Vitamin A (mcg)": 40.0,
+    },
+}
+
+# Farm-level precision nutrition multipliers based on production system
+SYSTEM_NUTRITION_FACTORS = {
+    "Hydroponic": {
+        "Vitamin C (mg)": 1.05,
+        "Potassium (mg)": 1.04,
+        "Fiber (g)": 0.96,
+        "note": "Controlled nutrient solution supports steady mineral & antioxidant uptake.",
+    },
+    "Coco coir": {
+        "Vitamin C (mg)": 1.04,
+        "Potassium (mg)": 1.03,
+        "Fiber (g)": 0.98,
+        "note": "Balanced aeration and root-zone moisture support consistent micronutrient delivery.",
+    },
+    "Rockwool": {
+        "Vitamin C (mg)": 1.03,
+        "Potassium (mg)": 1.03,
+        "Fiber (g)": 0.97,
+        "note": "High water-holding uniformity aids targeted fertigation.",
+    },
+    "Soil-based": {
+        "Fiber (g)": 1.05,
+        "Potassium (mg)": 1.02,
+        "Vitamin A (mcg)": 1.03,
+        "note": "Complex soil microbiome and organic matter can increase structural fiber & carotenoids.",
+    },
+    "Mixed": {
+        "Vitamin C (mg)": 1.02,
+        "Potassium (mg)": 1.02,
+        "note": "Hybrid production setup across units.",
+    },
+    "Other": {
+        "note": "Standard baseline reference applied.",
+    },
+}
 
 
 # --------------------------------------------------
@@ -166,7 +260,9 @@ def get_farms():
 
 def get_units():
     return query("""
-        SELECT units.*, farms.name AS farm_name
+        SELECT units.*,
+               farms.name AS farm_name,
+               farms.emirate AS emirate
         FROM units
         JOIN farms ON farms.id = units.farm_id
         ORDER BY units.id DESC
@@ -183,8 +279,10 @@ def get_cycles():
                crop_cycles.status,
                units.name AS unit_name,
                units.growing_system,
+               units.growing_medium,
                units.area_m2 AS unit_area_m2,
-               farms.name AS farm_name
+               farms.name AS farm_name,
+               farms.emirate AS emirate
         FROM crop_cycles
         JOIN units ON units.id = crop_cycles.unit_id
         JOIN farms ON farms.id = units.farm_id
@@ -246,12 +344,113 @@ def insert_observations_bulk(rows: list[tuple]) -> int:
         conn.close()
 
 
+def analyze_food_with_farm_details(
+    food: str,
+    farm_name: str,
+    emirate: str,
+    unit_name: str,
+    growing_system: str,
+    growing_medium: str,
+    unit_area_m2: float | None,
+    quantity_kg: float = 1.0,
+) -> dict:
+    """Inspect farm & greenhouse details for a food and return adjusted nutrition."""
+    base = NUTRITION_PER_100G.get(food, NUTRITION_PER_100G["Other"]).copy()
+    sys_cfg = SYSTEM_NUTRITION_FACTORS.get(
+        growing_system or "Other", SYSTEM_NUTRITION_FACTORS["Other"]
+    )
+
+    adjusted_100g = base.copy()
+    applied_adjustments = []
+
+    for nutrient, factor in sys_cfg.items():
+        if nutrient == "note":
+            continue
+        if nutrient in adjusted_100g:
+            old_val = adjusted_100g[nutrient]
+            new_val = round(old_val * factor, 2)
+            adjusted_100g[nutrient] = new_val
+            pct_change = round((factor - 1.0) * 100, 1)
+            sign = "+" if pct_change >= 0 else ""
+            applied_adjustments.append(f"{nutrient}: {sign}{pct_change}% ({growing_system})")
+
+    medium_text = (growing_medium or "").lower()
+    if any(k in medium_text for k in ["compost", "organic", "humic", "biochar"]):
+        for k in ["Fiber (g)", "Vitamin C (mg)", "Potassium (mg)"]:
+            if k in adjusted_100g:
+                adjusted_100g[k] = round(adjusted_100g[k] * 1.03, 2)
+        applied_adjustments.append(f"+3% on select nutrients from medium '{growing_medium}'")
+
+    hundred_g_units = max(float(quantity_kg), 0.0) * 10.0
+    total_yield = {
+        nut: round(val * hundred_g_units, 2) for nut, val in adjusted_100g.items()
+    }
+
+    return {
+        "food": food,
+        "farm_name": farm_name,
+        "emirate": emirate,
+        "unit_name": unit_name,
+        "growing_system": growing_system or "Unspecified",
+        "growing_medium": growing_medium or "Unspecified",
+        "unit_area_m2": unit_area_m2 if pd.notna(unit_area_m2) else "N/A",
+        "quantity_kg": float(quantity_kg),
+        "rationale": sys_cfg.get("note", ""),
+        "adjustments": applied_adjustments,
+        "base_100g": base,
+        "adjusted_100g": adjusted_100g,
+        "total_yield": total_yield,
+    }
+
+
+def compute_harvest_nutrition(harvests_df: pd.DataFrame) -> pd.DataFrame:
+    """Attach per-100g farm-adjusted and total batch/crop nutritional yields."""
+    if harvests_df.empty:
+        return pd.DataFrame()
+
+    df = harvests_df.copy()
+    effective_kg = df.apply(
+        lambda r: float(r["marketable_kg"])
+        if pd.notna(r.get("marketable_kg")) and float(r["marketable_kg"]) > 0
+        else float(r["harvested_kg"]),
+        axis=1,
+    )
+    df["effective_kg"] = effective_kg
+    hundred_g_units = df["effective_kg"] * 10.0
+
+    nutrients = list(next(iter(NUTRITION_PER_100G.values())).keys())
+    for nut in nutrients:
+        per_100g_col = f"{nut} / 100g"
+        total_col = f"Total {nut}"
+
+        def _adj_val(row):
+            base_val = NUTRITION_PER_100G.get(row["crop"], NUTRITION_PER_100G["Other"])[nut]
+            sys_cfg = SYSTEM_NUTRITION_FACTORS.get(
+                row.get("growing_system") or "Other", SYSTEM_NUTRITION_FACTORS["Other"]
+            )
+            factor = sys_cfg.get(nut, 1.0)
+            val = base_val * factor
+            medium_text = str(row.get("growing_medium") or "").lower()
+            if any(k in medium_text for k in ["compost", "organic", "humic", "biochar"]) and nut in [
+                "Fiber (g)",
+                "Vitamin C (mg)",
+                "Potassium (mg)",
+            ]:
+                val *= 1.03
+            return round(val, 2)
+
+        df[per_100g_col] = df.apply(_adj_val, axis=1)
+        df[total_col] = (df[per_100g_col] * hundred_g_units).round(2)
+
+    return df
+
+
 # --------------------------------------------------
 # SIDEBAR
 # --------------------------------------------------
 
 st.sidebar.title("🌱 Chain Cooperation")
-st.sidebar.caption("Agricultural Intelligence Engine")
+st.sidebar.caption("Agricultural & Precision Nutrition Engine")
 
 page = st.sidebar.radio(
     "Navigation",
@@ -262,12 +461,12 @@ page = st.sidebar.radio(
         "Crop Cycles",
         "Data Collection",
         "Harvest Records",
-        "Analytics & Reports"
-    ]
+        "Analytics & Reports",
+    ],
 )
 
 st.sidebar.divider()
-st.sidebar.caption("UAE Greenhouse MVP · Version 0.2")
+st.sidebar.caption("UAE Greenhouse MVP · Version 0.3")
 
 
 # --------------------------------------------------
@@ -285,17 +484,15 @@ if page == "Overview":
     farms = get_farms()
     units = get_units()
     cycles = get_cycles()
-
     observations = query("SELECT * FROM observations")
     harvests = query("SELECT * FROM harvests")
 
     col1, col2, col3, col4 = st.columns(4)
-
     col1.metric("Registered farms", len(farms))
     col2.metric("Greenhouse units", len(units))
     col3.metric(
         "Active crop cycles",
-        len(cycles[cycles.status == "active"]) if not cycles.empty else 0
+        len(cycles[cycles.status == "active"]) if not cycles.empty else 0,
     )
     col4.metric("Harvest batches", len(harvests))
 
@@ -308,29 +505,17 @@ if page == "Overview":
         )
 
     if not observations.empty:
-
         st.subheader("Recent agricultural observations")
-
-        recent = observations.sort_values(
-            "observed_at", ascending=False
-        ).head(10)
-
+        recent = observations.sort_values("observed_at", ascending=False).head(10)
         st.dataframe(recent, use_container_width=True)
 
         st.subheader("Measurement coverage")
-
         coverage = observations.groupby("domain").size()
-
         st.bar_chart(coverage)
 
     if not harvests.empty:
-
         st.subheader("Harvest performance")
-
-        st.metric(
-            "Total harvested",
-            f"{harvests.harvested_kg.sum():,.2f} kg"
-        )
+        st.metric("Total harvested", f"{harvests.harvested_kg.sum():,.2f} kg")
 
 
 # --------------------------------------------------
@@ -343,9 +528,7 @@ elif page == "Farm Registry":
     st.caption("Register the agricultural production site.")
 
     with st.form("farm_form"):
-
         name = st.text_input("Farm name")
-
         emirate = st.selectbox(
             "Emirate",
             [
@@ -355,50 +538,37 @@ elif page == "Farm Registry":
                 "Ajman",
                 "Umm Al Quwain",
                 "Ras Al Khaimah",
-                "Fujairah"
-            ]
+                "Fujairah",
+            ],
         )
-
-        location = st.text_input(
-            "Location / address description"
-        )
-
-        area = st.number_input(
-            "Total farm area (m²)",
-            min_value=0.0
-        )
-
-        submitted = st.form_submit_button(
-            "Register farm"
-        )
+        location = st.text_input("Location / address description")
+        area = st.number_input("Total farm area (m²)", min_value=0.0)
+        submitted = st.form_submit_button("Register farm")
 
         if submitted:
-
             if not name.strip():
                 st.error("Farm name is required.")
-
             else:
-
-                execute("""
+                execute(
+                    """
                     INSERT INTO farms
                     (name, emirate, location, area_m2, created_at)
                     VALUES (?, ?, ?, ?, ?)
-                """, (
-                    name.strip(),
-                    emirate,
-                    location.strip(),
-                    area,
-                    datetime.now().isoformat()
-                ))
-
+                    """,
+                    (
+                        name.strip(),
+                        emirate,
+                        location.strip(),
+                        area,
+                        datetime.now().isoformat(),
+                    ),
+                )
                 st.success("Farm registered successfully.")
                 st.rerun()
 
     st.divider()
     st.subheader("Registered farms")
-
-    farms = get_farms()
-    st.dataframe(farms, use_container_width=True)
+    st.dataframe(get_farms(), use_container_width=True)
 
 
 # --------------------------------------------------
@@ -408,30 +578,19 @@ elif page == "Farm Registry":
 elif page == "Greenhouse Management":
 
     st.title("Greenhouse Management")
-
     farms = get_farms()
 
     if farms.empty:
         st.warning("Register a farm first.")
-
     else:
-
         farm_labels = {
             f"{r.name} ({r.emirate}) [ID {r.id}]": r.id
             for r in farms.itertuples()
         }
 
         with st.form("unit_form"):
-
-            farm_label = st.selectbox(
-                "Select farm",
-                list(farm_labels.keys())
-            )
-
-            unit_name = st.text_input(
-                "Greenhouse / production unit name"
-            )
-
+            farm_label = st.selectbox("Select farm", list(farm_labels.keys()))
+            unit_name = st.text_input("Greenhouse / production unit name")
             system = st.selectbox(
                 "Growing system",
                 [
@@ -440,53 +599,38 @@ elif page == "Greenhouse Management":
                     "Coco coir",
                     "Rockwool",
                     "Mixed",
-                    "Other"
-                ]
+                    "Other",
+                ],
             )
-
-            medium = st.text_input(
-                "Growing medium details"
-            )
-
-            area = st.number_input(
-                "Production area (m²)",
-                min_value=0.0
-            )
-
-            submitted = st.form_submit_button(
-                "Register greenhouse"
-            )
+            medium = st.text_input("Growing medium details")
+            area = st.number_input("Production area (m²)", min_value=0.0)
+            submitted = st.form_submit_button("Register greenhouse")
 
             if submitted:
-
                 if not unit_name.strip():
                     st.error("Greenhouse name is required.")
-
                 else:
-
-                    execute("""
+                    execute(
+                        """
                         INSERT INTO units
                         (farm_id, name, growing_system,
                          growing_medium, area_m2)
                         VALUES (?, ?, ?, ?, ?)
-                    """, (
-                        farm_labels[farm_label],
-                        unit_name.strip(),
-                        system,
-                        medium.strip(),
-                        area
-                    ))
-
+                        """,
+                        (
+                            farm_labels[farm_label],
+                            unit_name.strip(),
+                            system,
+                            medium.strip(),
+                            area,
+                        ),
+                    )
                     st.success("Greenhouse registered.")
                     st.rerun()
 
         st.divider()
         st.subheader("Production units")
-
-        st.dataframe(
-            get_units(),
-            use_container_width=True
-        )
+        st.dataframe(get_units(), use_container_width=True)
 
 
 # --------------------------------------------------
@@ -496,26 +640,18 @@ elif page == "Greenhouse Management":
 elif page == "Crop Cycles":
 
     st.title("Crop Cycle Management")
-
     units = get_units()
 
     if units.empty:
         st.warning("Register a greenhouse first.")
-
     else:
-
         unit_labels = {
             f"{r.name} — {r.farm_name} [ID {r.id}]": r.id
             for r in units.itertuples()
         }
 
         with st.form("crop_form"):
-
-            unit_label = st.selectbox(
-                "Production unit",
-                list(unit_labels.keys())
-            )
-
+            unit_label = st.selectbox("Production unit", list(unit_labels.keys()))
             crop = st.selectbox(
                 "Crop",
                 [
@@ -524,43 +660,32 @@ elif page == "Crop Cycles":
                     "Lettuce",
                     "Strawberry",
                     "Pepper",
-                    "Other"
-                ]
+                    "Other",
+                ],
             )
-
             variety = st.text_input("Crop variety")
-
-            planting = st.date_input(
-                "Planting date",
-                value=date.today()
-            )
-
-            submitted = st.form_submit_button(
-                "Create crop cycle"
-            )
+            planting = st.date_input("Planting date", value=date.today())
+            submitted = st.form_submit_button("Create crop cycle")
 
             if submitted:
-
-                execute("""
+                execute(
+                    """
                     INSERT INTO crop_cycles
                     (unit_id, crop, variety, planting_date)
                     VALUES (?, ?, ?, ?)
-                """, (
-                    unit_labels[unit_label],
-                    crop,
-                    variety.strip(),
-                    planting.isoformat()
-                ))
-
+                    """,
+                    (
+                        unit_labels[unit_label],
+                        crop,
+                        variety.strip(),
+                        planting.isoformat(),
+                    ),
+                )
                 st.success("Crop cycle created.")
                 st.rerun()
 
     st.divider()
-
-    st.dataframe(
-        get_cycles(),
-        use_container_width=True
-    )
+    st.dataframe(get_cycles(), use_container_width=True)
 
 
 # --------------------------------------------------
@@ -570,15 +695,12 @@ elif page == "Crop Cycles":
 elif page == "Data Collection":
 
     st.title("Agricultural Data Collection")
-
     units = get_units()
     cycles = get_cycles()
 
     if units.empty:
         st.warning("Register a greenhouse first.")
-
     else:
-
         unit_labels = {
             f"{r.name} — {r.farm_name} [ID {r.id}]": r.id
             for r in units.itertuples()
@@ -590,9 +712,6 @@ elif page == "Data Collection":
         }
         valid_cycle_ids = set(cycles["id"].tolist()) if not cycles.empty else set()
 
-        # ----------------------------------------------
-        # BULK CSV IMPORT
-        # ----------------------------------------------
         with st.expander("Bulk CSV Import (Sensor & Lab Observations)", expanded=False):
             st.caption(
                 "Upload a CSV file with columns: domain, parameter, value, observed_at, "
@@ -625,7 +744,6 @@ elif page == "Data Collection":
                     st.warning("The uploaded CSV contains no data rows.")
                 elif raw_df is not None:
                     raw_df.columns = [str(c).strip() for c in raw_df.columns]
-
                     st.markdown("**Uploaded Data Preview**")
                     st.dataframe(raw_df.head(20), use_container_width=True)
 
@@ -634,8 +752,8 @@ elif page == "Data Collection":
 
                     for idx, r in raw_df.iterrows():
                         row_num = idx + 2
-
                         resolved_unit_id = None
+
                         if (
                             "unit_id" in raw_df.columns
                             and pd.notna(r.get("unit_id"))
@@ -792,9 +910,6 @@ elif page == "Data Collection":
 
         st.divider()
 
-        # ----------------------------------------------
-        # SINGLE OBSERVATION ENTRY
-        # ----------------------------------------------
         selected_unit_label = st.selectbox(
             "Greenhouse",
             list(unit_labels.keys()),
@@ -825,47 +940,23 @@ elif page == "Data Collection":
                 cycle_options[f"Cycle {r.id}: {r.crop} ({r.status})"] = int(r.id)
 
         with st.form("observation_form"):
-
             selected_cycle_label = st.selectbox(
                 "Crop cycle (optional)",
                 list(cycle_options.keys()),
             )
-
-            value = st.number_input(
-                "Measured value",
-                value=0.0,
-                format="%.4f"
-            )
-
+            value = st.number_input("Measured value", value=0.0, format="%.4f")
             meas_unit = VALID_DOMAINS[domain][parameter]
-
-            observed = st.date_input(
-                "Observation date",
-                value=date.today()
-            )
-
-            source = st.selectbox(
-                "Data source",
-                sorted(VALID_SOURCES)
-            )
-
-            source_name = st.text_input(
-                "Device, operator or laboratory reference"
-            )
-
+            observed = st.date_input("Observation date", value=date.today())
+            source = st.selectbox("Data source", sorted(VALID_SOURCES))
+            source_name = st.text_input("Device, operator or laboratory reference")
             validation = st.selectbox(
                 "Validation status",
-                ["pending", "verified", "rejected"]
+                ["pending", "verified", "rejected"],
             )
-
             notes = st.text_area("Additional notes")
-
-            submitted = st.form_submit_button(
-                "Save observation"
-            )
+            submitted = st.form_submit_button("Save observation")
 
             if submitted:
-
                 insert_observations_bulk(
                     [
                         (
@@ -883,16 +974,15 @@ elif page == "Data Collection":
                         )
                     ]
                 )
-
                 st.success("Observation saved.")
                 st.rerun()
 
     st.divider()
     st.subheader("Observation history")
-
-    obs = query("SELECT * FROM observations ORDER BY id DESC")
-
-    st.dataframe(obs, use_container_width=True)
+    st.dataframe(
+        query("SELECT * FROM observations ORDER BY id DESC"),
+        use_container_width=True,
+    )
 
 
 # --------------------------------------------------
@@ -902,103 +992,65 @@ elif page == "Data Collection":
 elif page == "Harvest Records":
 
     st.title("Harvest & Food Batch Records")
-
     cycles = get_cycles()
 
     if cycles.empty:
         st.warning("Create a crop cycle first.")
-
     else:
-
         cycle_labels = {
             f"{r.crop} | {r.unit_name} | Cycle {r.id}": r.id
             for r in cycles.itertuples()
         }
 
         with st.form("harvest_form"):
-
-            cycle_label = st.selectbox(
-                "Crop cycle",
-                list(cycle_labels.keys())
-            )
-
-            batch = st.text_input(
-                "Unique batch code"
-            )
-
-            harvest_date = st.date_input(
-                "Harvest date",
-                value=date.today()
-            )
-
-            total = st.number_input(
-                "Total harvested (kg)",
-                min_value=0.0
-            )
-
-            marketable = st.number_input(
-                "Marketable quantity (kg)",
-                min_value=0.0
-            )
-
-            rejected = st.number_input(
-                "Rejected quantity (kg)",
-                min_value=0.0
-            )
-
+            cycle_label = st.selectbox("Crop cycle", list(cycle_labels.keys()))
+            batch = st.text_input("Unique batch code")
+            harvest_date = st.date_input("Harvest date", value=date.today())
+            total = st.number_input("Total harvested (kg)", min_value=0.0)
+            marketable = st.number_input("Marketable quantity (kg)", min_value=0.0)
+            rejected = st.number_input("Rejected quantity (kg)", min_value=0.0)
             grade = st.selectbox(
                 "Produce grade",
-                ["Unclassified", "Grade A", "Grade B", "Grade C"]
+                ["Unclassified", "Grade A", "Grade B", "Grade C"],
             )
-
-            submitted = st.form_submit_button(
-                "Save harvest batch"
-            )
+            submitted = st.form_submit_button("Save harvest batch")
 
             if submitted:
-
                 if not batch.strip():
                     st.error("Batch code is required.")
-
                 elif marketable + rejected > total:
                     st.error(
                         "Marketable and rejected quantities "
                         "cannot exceed total harvested quantity."
                     )
-
                 else:
-
                     try:
-
-                        execute("""
+                        execute(
+                            """
                             INSERT INTO harvests
                             (crop_cycle_id, batch_code, harvest_date,
                              harvested_kg, marketable_kg,
                              rejected_kg, grade)
                             VALUES (?, ?, ?, ?, ?, ?, ?)
-                        """, (
-                            cycle_labels[cycle_label],
-                            batch.strip(),
-                            harvest_date.isoformat(),
-                            total,
-                            marketable,
-                            rejected,
-                            grade
-                        ))
-
+                            """,
+                            (
+                                cycle_labels[cycle_label],
+                                batch.strip(),
+                                harvest_date.isoformat(),
+                                total,
+                                marketable,
+                                rejected,
+                                grade,
+                            ),
+                        )
                         st.success("Harvest batch recorded.")
                         st.rerun()
-
                     except sqlite3.IntegrityError:
                         st.error("This batch code already exists.")
 
     st.divider()
-
     st.subheader("Harvest history")
-
-    harvests = query("SELECT * FROM harvests")
-
-    st.dataframe(harvests, use_container_width=True)
+    st.dataframe(query("SELECT * FROM harvests"), use_container_width=True)
 
 
 # --------------------------------------------------
@@ -1007,13 +1059,20 @@ elif page == "Harvest Records":
 
 elif page == "Analytics & Reports":
 
-    st.title("Agricultural Intelligence & Analytics")
+    st.title("Agricultural & Precision Nutrition Intelligence")
+    st.caption(
+        "Combine farm and greenhouse details with crop nutritional profiles "
+        "to visualize nutrient density and harvest nutritional output."
+    )
 
     observations = query("""
         SELECT observations.*,
                units.name AS unit_name,
+               units.growing_system AS growing_system,
+               units.growing_medium AS growing_medium,
                units.area_m2 AS unit_area_m2,
-               farms.name AS farm_name
+               farms.name AS farm_name,
+               farms.emirate AS emirate
         FROM observations
         JOIN units ON units.id = observations.unit_id
         JOIN farms ON farms.id = units.farm_id
@@ -1028,315 +1087,274 @@ elif page == "Analytics & Reports":
                crop_cycles.status,
                units.name AS unit_name,
                units.growing_system,
+               units.growing_medium,
                units.area_m2 AS unit_area_m2,
-               farms.name AS farm_name
+               farms.name AS farm_name,
+               farms.emirate AS emirate
         FROM harvests
         JOIN crop_cycles ON crop_cycles.id = harvests.crop_cycle_id
         JOIN units ON units.id = crop_cycles.unit_id
         JOIN farms ON farms.id = units.farm_id
     """)
 
-    # ----------------------------------------------
-    # 1. OVERALL KPI SUMMARY
-    # ----------------------------------------------
-    st.subheader("Production & Resource Overview")
+    tab_nutrition, tab_agronomy = st.tabs(
+        ["🥗 Nutritional Content Graphics", "🌿 Agronomy & Harvest Telemetry"]
+    )
 
-    if harvests.empty:
-        st.info(
-            "Harvest records are required to calculate cycle yield and "
-            "water productivity. Add records in Harvest Records."
-        )
-    else:
-        total_harvest = harvests["harvested_kg"].fillna(0).sum()
-        total_marketable = harvests["marketable_kg"].fillna(0).sum()
-
-        distinct_units = harvests[["unit_id", "unit_area_m2"]].drop_duplicates(
-            subset=["unit_id"]
-        )
-        total_area = distinct_units["unit_area_m2"].dropna().sum()
-
-        water_obs = (
-            observations[observations["parameter"] == "Water consumption"].copy()
-            if not observations.empty
-            else pd.DataFrame()
-        )
-        total_water = water_obs["value"].fillna(0).sum() if not water_obs.empty else 0.0
-
-        k1, k2, k3, k4 = st.columns(4)
-        k1.metric("Total harvested", f"{total_harvest:,.2f} kg")
-        k2.metric(
-            "Marketable share",
-            f"{(total_marketable / total_harvest * 100):.1f}%"
-            if total_harvest > 0 else "N/A"
-        )
-        k3.metric(
-            "Area yield (distinct units)",
-            f"{(total_harvest / total_area):.3f} kg/m²"
-            if total_area > 0 else "N/A"
-        )
-        k4.metric(
-            "Overall water productivity",
-            f"{(total_harvest / total_water):.3f} kg/m³"
-            if total_water > 0 else "N/A"
+    with tab_nutrition:
+        st.subheader("Farm-Aware Precision Nutrition Analyzer")
+        st.caption(
+            "Looks up the farm, emirate, greenhouse unit, growing system, and medium "
+            "linked to each entered food/crop cycle before calculating nutritional content."
         )
 
-    st.divider()
+        cycles_full = get_cycles()
+        units_full = get_units()
 
-    # ----------------------------------------------
-    # 2. SIDE-BY-SIDE CROP CYCLE COMPARISONS
-    # ----------------------------------------------
-    st.subheader("Crop Cycle Comparison: Yield & Water Productivity")
-
-    if harvests.empty:
-        st.caption("No harvest batches available for crop cycle comparison.")
-    else:
-        cycle_harvests = (
-            harvests.groupby(
-                [
-                    "crop_cycle_id",
-                    "unit_id",
-                    "crop",
-                    "variety",
-                    "unit_name",
-                    "farm_name",
-                    "planting_date",
-                    "status",
-                    "unit_area_m2",
-                ],
-                dropna=False,
+        if cycles_full.empty:
+            st.info(
+                "No crop cycles found yet. Create a crop cycle in **Crop Cycles** "
+                "so each food is linked to a specific farm and greenhouse unit."
             )
-            .agg(
-                harvest_batches=("id", "count"),
-                total_harvest_kg=("harvested_kg", "sum"),
-                marketable_kg=("marketable_kg", "sum"),
-                rejected_kg=("rejected_kg", "sum"),
-            )
-            .reset_index()
-        )
-
-        water_rows = (
-            observations[observations["parameter"] == "Water consumption"].copy()
-            if not observations.empty
-            else pd.DataFrame(columns=["unit_id", "crop_cycle_id", "observed_at", "value"])
-        )
-
-        cycle_water_list = []
-        for row in cycle_harvests.itertuples():
-            if not water_rows.empty and "crop_cycle_id" in water_rows.columns:
-                w_direct = water_rows[water_rows["crop_cycle_id"] == row.crop_cycle_id]
-            else:
-                w_direct = pd.DataFrame()
-
-            if not w_direct.empty:
-                water_m3 = w_direct["value"].fillna(0).sum()
-            else:
-                w_sub = water_rows[water_rows["unit_id"] == row.unit_id] if not water_rows.empty else pd.DataFrame()
-                if not w_sub.empty and pd.notna(row.planting_date):
-                    w_after_plant = w_sub[w_sub["observed_at"] >= str(row.planting_date)]
-                    water_m3 = (
-                        w_after_plant["value"].fillna(0).sum()
-                        if not w_after_plant.empty
-                        else w_sub["value"].fillna(0).sum()
-                    )
-                elif not w_sub.empty:
-                    water_m3 = w_sub["value"].fillna(0).sum()
-                else:
-                    water_m3 = 0.0
-
-            cycle_water_list.append(water_m3)
-
-        cycle_harvests["water_used_m3"] = cycle_water_list
-        cycle_harvests["yield_per_m2"] = cycle_harvests.apply(
-            lambda r: (r["total_harvest_kg"] / r["unit_area_m2"])
-            if pd.notna(r["unit_area_m2"]) and r["unit_area_m2"] > 0
-            else None,
-            axis=1,
-        )
-        cycle_harvests["water_productivity_kg_m3"] = cycle_harvests.apply(
-            lambda r: (r["total_harvest_kg"] / r["water_used_m3"])
-            if r["water_used_m3"] > 0
-            else None,
-            axis=1,
-        )
-        cycle_harvests["cycle_label"] = cycle_harvests.apply(
-            lambda r: f"Cycle {r['crop_cycle_id']}: {r['crop']} ({r['unit_name']})",
-            axis=1,
-        )
-
-        selected_cycles = st.multiselect(
-            "Select crop cycles to compare",
-            options=cycle_harvests["cycle_label"].tolist(),
-            default=cycle_harvests["cycle_label"].tolist()[:6],
-        )
-
-        comp_df = cycle_harvests[
-            cycle_harvests["cycle_label"].isin(selected_cycles)
-        ].copy()
-
-        if comp_df.empty:
-            st.info("Select at least one crop cycle above to view charts.")
         else:
-            left_chart, right_chart = st.columns(2)
+            harvest_totals_by_cycle = (
+                harvests.groupby("crop_cycle_id")["marketable_kg"]
+                .sum()
+                .to_dict()
+                if not harvests.empty
+                else {}
+            )
 
-            with left_chart:
-                st.markdown("**Yield by Crop Cycle (kg)**")
-                yield_chart_df = comp_df.set_index("cycle_label")[
-                    ["total_harvest_kg", "marketable_kg", "rejected_kg"]
-                ]
-                st.bar_chart(yield_chart_df, use_container_width=True)
-
-            with right_chart:
-                st.markdown("**Water Productivity by Crop Cycle (kg/m³)**")
-                wp_chart_df = (
-                    comp_df.set_index("cycle_label")[["water_productivity_kg_m3"]]
-                    .dropna()
+            entry_map = {}
+            for r in cycles_full.itertuples():
+                unit_row = units_full[units_full["id"] == r.unit_id]
+                medium_val = (
+                    unit_row.iloc[0]["growing_medium"]
+                    if not unit_row.empty
+                    else ""
                 )
-                if wp_chart_df.empty:
-                    st.caption(
-                        "No water consumption observations recorded for the "
-                        "selected crop cycles."
-                    )
-                else:
-                    st.bar_chart(wp_chart_df, use_container_width=True)
+                default_kg = float(harvest_totals_by_cycle.get(r.id, 1.0) or 1.0)
+                label = (
+                    f"{r.crop} ({r.variety or 'Standard'}) — {r.unit_name} "
+                    f"[{r.farm_name}] (Cycle #{r.id})"
+                )
+                entry_map[label] = {
+                    "food": r.crop,
+                    "farm_name": r.farm_name,
+                    "emirate": r.emirate,
+                    "unit_name": r.unit_name,
+                    "growing_system": r.growing_system,
+                    "growing_medium": medium_val,
+                    "unit_area_m2": r.unit_area_m2,
+                    "default_kg": default_kg,
+                }
 
-            st.markdown("**Cycle Performance Summary Table**")
-            display_cols = [
-                "cycle_label",
-                "farm_name",
-                "planting_date",
-                "status",
-                "harvest_batches",
-                "total_harvest_kg",
-                "marketable_kg",
-                "rejected_kg",
-                "water_used_m3",
-                "yield_per_m2",
-                "water_productivity_kg_m3",
-            ]
+            selected_entry_label = st.selectbox(
+                "Select an entered food / crop cycle",
+                options=list(entry_map.keys()),
+                key="farm_food_selector",
+            )
+            meta = entry_map[selected_entry_label]
+
+            qty_kg = st.number_input(
+                "Quantity to analyze (kg)",
+                min_value=0.05,
+                value=max(meta["default_kg"], 0.1),
+                step=0.5,
+                key="farm_food_qty_kg",
+            )
+
+            analysis = analyze_food_with_farm_details(
+                food=meta["food"],
+                farm_name=meta["farm_name"],
+                emirate=meta["emirate"],
+                unit_name=meta["unit_name"],
+                growing_system=meta["growing_system"],
+                growing_medium=meta["growing_medium"],
+                unit_area_m2=meta["unit_area_m2"],
+                quantity_kg=qty_kg,
+            )
+
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("Farm & Emirate", f"{analysis['farm_name']} ({analysis['emirate']})")
+            m2.metric("Greenhouse Unit", analysis["unit_name"])
+            m3.metric("Growing System", analysis["growing_system"])
+            m4.metric("Unit Area", f"{analysis['unit_area_m2']} m²")
+
+            st.caption(
+                f"**Growing Medium:** {analysis['growing_medium']} · "
+                f"**Agronomic Note:** {analysis['rationale']}"
+            )
+            if analysis["adjustments"]:
+                st.write(
+                    "**Applied Farm Adjustments (per 100 g):** "
+                    + ", ".join(analysis["adjustments"])
+                )
+
+            comp_df = pd.DataFrame(
+                {
+                    "Baseline (per 100g)": analysis["base_100g"],
+                    "Farm-Adjusted (per 100g)": analysis["adjusted_100g"],
+                }
+            )
+
+            g1, g2 = st.columns(2)
+            with g1:
+                st.markdown(
+                    f"**{analysis['food']}: Baseline vs. Farm-Adjusted (per 100g)**"
+                )
+                st.bar_chart(comp_df)
+
+            with g2:
+                st.markdown(f"**Total Nutritional Content for {qty_kg:,.2f} kg**")
+                total_df = pd.DataFrame.from_dict(
+                    analysis["total_yield"],
+                    orient="index",
+                    columns=[f"Total ({qty_kg} kg)"],
+                )
+                st.bar_chart(total_df)
+
             st.dataframe(
-                comp_df[display_cols].round(3),
+                pd.DataFrame(
+                    {
+                        "Nutrient": list(analysis["base_100g"].keys()),
+                        "Baseline / 100g": list(analysis["base_100g"].values()),
+                        "Farm-Adjusted / 100g": list(analysis["adjusted_100g"].values()),
+                        f"Total for {qty_kg:g} kg": list(analysis["total_yield"].values()),
+                    }
+                ).set_index("Nutrient"),
                 use_container_width=True,
             )
 
-    st.divider()
+        st.divider()
+        st.subheader("Food Nutritional Profile Comparison (Per 100 g)")
 
-    # ----------------------------------------------
-    # 3. OBSERVATION TIME-SERIES CHARTS
-    # ----------------------------------------------
-    st.subheader("Observation Time-Series Trends")
-
-    if observations.empty:
-        st.info(
-            "No observations recorded yet. Log readings in Data Collection "
-            "to view time-series trends."
-        )
-    else:
-        obs_df = observations.copy()
-        obs_df["obs_date"] = pd.to_datetime(obs_df["observed_at"], errors="coerce")
-        obs_df = obs_df.dropna(subset=["obs_date"])
-
-        f1, f2, f3 = st.columns(3)
-
-        unit_options = ["All greenhouses"] + sorted(
-            obs_df["unit_name"].dropna().unique().tolist()
-        )
-        sel_unit = f1.selectbox("Greenhouse unit", unit_options, key="ts_unit")
-
-        unit_filtered = (
-            obs_df if sel_unit == "All greenhouses"
-            else obs_df[obs_df["unit_name"] == sel_unit]
+        all_crops = sorted(NUTRITION_PER_100G.keys())
+        selected_crops = st.multiselect(
+            "Select foods / crops to compare",
+            options=all_crops,
+            default=["Tomato", "Lettuce", "Pepper", "Strawberry"],
         )
 
-        domain_options = sorted(unit_filtered["domain"].dropna().unique().tolist())
-        sel_domain = f2.selectbox("Domain", domain_options, key="ts_domain")
-
-        domain_filtered = unit_filtered[unit_filtered["domain"] == sel_domain]
-        param_options = sorted(domain_filtered["parameter"].dropna().unique().tolist())
-        sel_param = f3.selectbox("Parameter", param_options, key="ts_param")
-
-        series_df = domain_filtered[domain_filtered["parameter"] == sel_param].copy()
-
-        if not series_df.empty:
-            min_d = series_df["obs_date"].min().date()
-            max_d = series_df["obs_date"].max().date()
-
-            if min_d < max_d:
-                date_range = st.date_input(
-                    "Date range",
-                    value=(min_d, max_d),
-                    min_value=min_d,
-                    max_value=max_d,
-                    key="ts_dates",
-                )
-                if isinstance(date_range, tuple) and len(date_range) == 2:
-                    start_d, end_d = date_range
-                    series_df = series_df[
-                        (series_df["obs_date"].dt.date >= start_d)
-                        & (series_df["obs_date"].dt.date <= end_d)
-                    ]
-
-        if series_df.empty:
-            st.warning("No observations match the selected filters.")
+        if not selected_crops:
+            st.info("Select at least one food/crop above to display nutritional charts.")
         else:
-            unit_label = series_df["unit"].iloc[0]
-            m1, m2, m3, m4 = st.columns(4)
-            m1.metric("Readings", len(series_df))
-            m2.metric("Minimum", f"{series_df['value'].min():.3f} {unit_label}")
-            m3.metric("Average", f"{series_df['value'].mean():.3f} {unit_label}")
-            m4.metric("Maximum", f"{series_df['value'].max():.3f} {unit_label}")
+            profile_df = pd.DataFrame(
+                {crop: NUTRITION_PER_100G[crop] for crop in selected_crops}
+            ).T
+            profile_df.index.name = "Food / Crop"
 
-            if sel_unit == "All greenhouses" and series_df["unit_name"].nunique() > 1:
-                pivoted = (
-                    series_df.pivot_table(
-                        index="obs_date",
-                        columns="unit_name",
-                        values="value",
-                        aggfunc="mean",
-                    )
+            col_left, col_right = st.columns([1.2, 1])
+            with col_left:
+                st.markdown("**Nutrient Density per 100 g by Food**")
+                st.bar_chart(profile_df)
+
+            with col_right:
+                st.markdown("**Single-Nutrient Comparison Across Foods**")
+                chosen_nutrient = st.selectbox(
+                    "Choose nutrient",
+                    options=list(profile_df.columns),
+                    index=4 if "Vitamin C (mg)" in profile_df.columns else 0,
+                )
+                st.bar_chart(profile_df[[chosen_nutrient]])
+
+            with st.expander("View Per-100g Nutritional Reference Table"):
+                st.dataframe(profile_df, use_container_width=True)
+
+        st.divider()
+        st.subheader("Harvest Batch Nutritional Output")
+
+        if harvests.empty:
+            st.info(
+                "No harvest batches recorded yet. Add a harvest in **Harvest Records** "
+                "to see total nutritional output from your actual yield."
+            )
+        else:
+            nut_harvests = compute_harvest_nutrition(harvests)
+            harvest_crops = sorted(nut_harvests["crop"].unique().tolist())
+            filter_crop = st.selectbox(
+                "Filter harvest nutrition by food/crop",
+                options=["All Crops"] + harvest_crops,
+            )
+
+            filtered_nh = (
+                nut_harvests
+                if filter_crop == "All Crops"
+                else nut_harvests[nut_harvests["crop"] == filter_crop]
+            )
+
+            total_nut_cols = [c for c in filtered_nh.columns if c.startswith("Total ")]
+            by_crop_totals = filtered_nh.groupby("crop")[total_nut_cols].sum()
+
+            k1, k2, k3, k4 = st.columns(4)
+            k1.metric("Effective Yield Used", f"{filtered_nh['effective_kg'].sum():,.2f} kg")
+            k2.metric(
+                "Total Calories",
+                f"{filtered_nh['Total Calories (kcal)'].sum():,.0f} kcal",
+            )
+            k3.metric(
+                "Total Protein",
+                f"{filtered_nh['Total Protein (g)'].sum():,.1f} g",
+            )
+            k4.metric(
+                "Total Vitamin C",
+                f"{filtered_nh['Total Vitamin C (mg)'].sum():,.1f} mg",
+            )
+
+            c1, c2 = st.columns(2)
+            with c1:
+                st.markdown("**Total Nutritional Yield by Crop**")
+                st.bar_chart(by_crop_totals)
+
+            with c2:
+                st.markdown("**Nutritional Output Trend Over Harvest Dates**")
+                trend_nutrient = st.selectbox(
+                    "Select total nutrient for timeline",
+                    options=total_nut_cols,
+                )
+                trend_df = (
+                    filtered_nh.groupby("harvest_date")[trend_nutrient]
+                    .sum()
                     .sort_index()
                 )
-                st.line_chart(pivoted, use_container_width=True)
-            else:
-                daily_series = (
-                    series_df.groupby("obs_date", as_index=True)["value"]
-                    .mean()
-                    .sort_index()
-                    .rename(f"{sel_param} ({unit_label})")
-                )
-                st.line_chart(daily_series, use_container_width=True)
+                st.line_chart(trend_df)
 
-    st.divider()
+            st.dataframe(
+                filtered_nh[
+                    [
+                        "batch_code",
+                        "harvest_date",
+                        "farm_name",
+                        "unit_name",
+                        "growing_system",
+                        "crop",
+                        "effective_kg",
+                    ]
+                    + total_nut_cols
+                ],
+                use_container_width=True,
+            )
 
-    # ----------------------------------------------
-    # 4. EXPORT FARM DATA
-    # ----------------------------------------------
-    st.subheader("Export farm data")
+    with tab_agronomy:
+        if observations.empty:
+            st.info("No sensor, lab, or field observations recorded yet.")
+        else:
+            st.subheader("Observation Trends")
+            domains_avail = sorted(observations["domain"].unique().tolist())
+            sel_domain = st.selectbox("Domain", domains_avail, key="ana_domain")
+            dom_df = observations[observations["domain"] == sel_domain]
 
-    for table in [
-        "farms",
-        "units",
-        "crop_cycles",
-        "observations",
-        "harvests",
-    ]:
-        df = query(f"SELECT * FROM {table}")
-        st.download_button(
-            f"Download {table}.csv",
-            df.to_csv(index=False).encode("utf-8"),
-            file_name=f"{table}.csv",
-            mime="text/csv",
-            key=f"download_{table}",
-        )
+            params_avail = sorted(dom_df["parameter"].unique().tolist())
+            sel_param = st.selectbox("Parameter", params_avail, key="ana_param")
+            param_df = dom_df[dom_df["parameter"] == sel_param].copy()
+            param_df["observed_dt"] = pd.to_datetime(param_df["observed_at"])
+            param_df = param_df.sort_values("observed_dt")
 
+            st.line_chart(param_df.set_index("observed_dt")["value"])
 
-# --------------------------------------------------
-# FOOTER
-# --------------------------------------------------
-
-st.divider()
-
-st.caption(
-    "Chain Cooperation | Agricultural Intelligence Engine | "
-    "Prototype 0.2. All timestamps and observations are "
-    "prototype records. Verify source data before operational use."
-)
+        if not harvests.empty:
+            st.subheader("Harvest Quantities by Batch")
+            h_chart = harvests.set_index("batch_code")[
+                ["harvested_kg", "marketable_kg", "rejected_kg"]
+            ].fillna(0)
+            st.bar_chart(h_chart)
